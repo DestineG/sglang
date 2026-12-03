@@ -1279,3 +1279,294 @@ def fused_recurrent_gated_delta_rule_update(
 
 
 fused_recurrent_gdn = fused_recurrent_gated_delta_rule
+
+
+@triton.jit
+def fused_recurrent_gdn_int8_packed_decode_kernel(
+    mixed_qkv,
+    a,
+    b,
+    A_log,
+    dt_bias,
+    o,
+    h_q,       # [num_slots, HV, V, K] int8
+    h_scale,   # [num_slots, HV, V] bfloat16 or float32
+    ssm_state_indices,
+    scale,
+    stride_mixed_qkv_tok: tl.constexpr,
+    stride_a_tok: tl.constexpr,
+    stride_b_tok: tl.constexpr,
+    stride_hq_slot: tl.constexpr,
+    stride_hs_slot: tl.constexpr,
+    stride_indices_seq: tl.constexpr,
+    H: tl.constexpr,
+    HV: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BK: tl.constexpr,
+    BV: tl.constexpr,
+    SOFTPLUS_THRESHOLD: tl.constexpr,
+    USE_QK_L2NORM_IN_KERNEL: tl.constexpr,
+):
+    i_v, i_nh = tl.program_id(0), tl.program_id(1)
+    i_n, i_hv = i_nh // HV, i_nh % HV
+    i_h = i_hv // (HV // H)
+
+    o_k = tl.arange(0, BK)
+    o_v = i_v * BV + tl.arange(0, BV)
+    mask_k = o_k < K
+    mask_v = o_v < V
+    mask_h = mask_v[:, None] & mask_k[None, :]
+
+    state_idx = tl.load(ssm_state_indices + i_n * stride_indices_seq).to(tl.int64)
+    p_o = o + (i_n * HV + i_hv) * V + o_v
+    if state_idx < 0:
+        zero = tl.zeros([BV], dtype=tl.float32).to(p_o.dtype.element_ty)
+        tl.store(p_o, zero, mask=mask_v)
+        return
+
+    p_hs = h_scale + state_idx * stride_hs_slot + i_hv * V + o_v
+    p_hq = h_q + state_idx * stride_hq_slot + i_hv * V * K + o_v[:, None] * K + o_k[None, :]
+    b_s = tl.load(p_hs, mask=mask_v, other=0.0).to(tl.float32)
+    b_h = tl.load(p_hq, mask=mask_h, other=0).to(tl.float32) * b_s[:, None]
+
+    p_mixed = mixed_qkv + i_n * stride_mixed_qkv_tok
+    q_off = i_h * K + o_k
+    k_off = (H * K) + i_h * K + o_k
+    v_off = (2 * H * K) + i_hv * V + o_v
+    b_q = tl.load(p_mixed + q_off, mask=mask_k, other=0.0).to(tl.float32)
+    b_k = tl.load(p_mixed + k_off, mask=mask_k, other=0.0).to(tl.float32)
+    b_v = tl.load(p_mixed + v_off, mask=mask_v, other=0.0).to(tl.float32)
+
+    if USE_QK_L2NORM_IN_KERNEL:
+        b_q = b_q / tl.sqrt(tl.sum(b_q * b_q) + 1e-6)
+        b_k = b_k / tl.sqrt(tl.sum(b_k * b_k) + 1e-6)
+    b_q = b_q * scale
+
+    a_val = tl.load(a + i_n * stride_a_tok + i_hv).to(tl.float32)
+    b_val = tl.load(b + i_n * stride_b_tok + i_hv).to(tl.float32)
+    A_log_val = tl.load(A_log + i_hv).to(tl.float32)
+    dt_bias_val = tl.load(dt_bias + i_hv).to(tl.float32)
+    x = a_val + dt_bias_val
+    softplus_x = tl.where(x <= SOFTPLUS_THRESHOLD, tl.log(1.0 + tl.exp(x)), x)
+    g_val = -tl.exp(A_log_val) * softplus_x
+    beta_val = tl.sigmoid(b_val).to(b.dtype.element_ty).to(tl.float32)
+
+    b_h *= exp(g_val)
+    b_v -= tl.sum(b_h * b_k[None, :], 1)
+    b_v *= beta_val
+    b_h += b_v[:, None] * b_k[None, :]
+    b_o = tl.sum(b_h * b_q[None, :], 1)
+    tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=mask_v)
+
+    row_max = tl.max(tl.abs(b_h), axis=1)
+    new_s_stored = (tl.maximum(row_max, 1e-12) / 127.0).to(h_scale.dtype.element_ty)
+    inv_s = 1.0 / tl.maximum(new_s_stored.to(tl.float32), 1e-12)
+    q_i8 = tl.clamp(tl.floor(b_h * inv_s[:, None] + 0.5), -127.0, 127.0).to(tl.int8)
+    tl.store(p_hq, q_i8, mask=mask_h)
+    tl.store(p_hs, new_s_stored, mask=mask_v)
+
+
+def fused_recurrent_gdn_int8_packed_decode(
+    mixed_qkv: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    scale: float,
+    h_q: torch.Tensor,
+    h_scale: torch.Tensor,
+    out: torch.Tensor,
+    ssm_state_indices: torch.Tensor,
+    use_qk_l2norm_in_kernel: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    B = mixed_qkv.shape[0]
+    HV, V, K = h_q.shape[-3:]
+    q_dim = (mixed_qkv.shape[1] - HV * V) // 2
+    H = q_dim // K
+    BK = triton.next_power_of_2(K)
+    BV = min(triton.next_power_of_2(V), 32)
+    grid = (triton.cdiv(V, BV), B * HV)
+    fused_recurrent_gdn_int8_packed_decode_kernel[grid](
+        mixed_qkv=mixed_qkv,
+        a=a,
+        b=b,
+        A_log=A_log,
+        dt_bias=dt_bias,
+        o=out,
+        h_q=h_q,
+        h_scale=h_scale,
+        ssm_state_indices=ssm_state_indices,
+        scale=scale,
+        stride_mixed_qkv_tok=mixed_qkv.stride(0),
+        stride_a_tok=a.stride(0),
+        stride_b_tok=b.stride(0),
+        stride_hq_slot=h_q.stride(0),
+        stride_hs_slot=h_scale.stride(0),
+        stride_indices_seq=ssm_state_indices.stride(0),
+        H=H,
+        HV=HV,
+        K=K,
+        V=V,
+        BK=BK,
+        BV=BV,
+        SOFTPLUS_THRESHOLD=20.0,
+        USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
+        num_warps=2,
+        num_stages=3,
+    )
+    return out, h_q
+
+
+@triton.jit
+def fused_recurrent_gdn_int4_packed_decode_kernel(
+    mixed_qkv,
+    a,
+    b,
+    A_log,
+    dt_bias,
+    o,
+    h_q,       # [num_slots, HV, V, K//2] uint8 (split-half packed: lo=k[0..K/2), hi=k[K/2..K), biased +8)
+    h_scale,   # [num_slots, HV, V] bfloat16 or float32
+    ssm_state_indices,
+    scale,
+    stride_mixed_qkv_tok: tl.constexpr,
+    stride_a_tok: tl.constexpr,
+    stride_b_tok: tl.constexpr,
+    stride_hq_slot: tl.constexpr,
+    stride_hs_slot: tl.constexpr,
+    stride_indices_seq: tl.constexpr,
+    H: tl.constexpr,
+    HV: tl.constexpr,
+    K: tl.constexpr,
+    V: tl.constexpr,
+    BK_HALF: tl.constexpr,
+    BV: tl.constexpr,
+    SOFTPLUS_THRESHOLD: tl.constexpr,
+    USE_QK_L2NORM_IN_KERNEL: tl.constexpr,
+):
+    i_v, i_nh = tl.program_id(0), tl.program_id(1)
+    i_n, i_hv = i_nh // HV, i_nh % HV
+    i_h = i_hv // (HV // H)
+
+    K_HALF: tl.constexpr = K // 2
+    o_kh = tl.arange(0, BK_HALF)
+    o_v = i_v * BV + tl.arange(0, BV)
+    mask_kh = o_kh < K_HALF
+    mask_v = o_v < V
+    mask_h = mask_v[:, None] & mask_kh[None, :]
+
+    state_idx = tl.load(ssm_state_indices + i_n * stride_indices_seq).to(tl.int64)
+    p_o = o + (i_n * HV + i_hv) * V + o_v
+    if state_idx < 0:
+        zero = tl.zeros([BV], dtype=tl.float32).to(p_o.dtype.element_ty)
+        tl.store(p_o, zero, mask=mask_v)
+        return
+
+    p_hs = h_scale + state_idx * stride_hs_slot + i_hv * V + o_v
+    p_hq = h_q + state_idx * stride_hq_slot + i_hv * V * K_HALF + o_v[:, None] * K_HALF + o_kh[None, :]
+    b_s = tl.load(p_hs, mask=mask_v, other=0.0).to(tl.float32)
+    packed = tl.load(p_hq, mask=mask_h, other=0x88)
+    b_h0 = ((packed & 0x0F).to(tl.float32) - 8.0) * b_s[:, None]
+    b_h1 = ((packed >> 4).to(tl.float32) - 8.0) * b_s[:, None]
+
+    p_mixed = mixed_qkv + i_n * stride_mixed_qkv_tok
+    q_base = i_h * K
+    k_base = (H * K) + i_h * K
+    v_off = (2 * H * K) + i_hv * V + o_v
+
+    b_q0 = tl.load(p_mixed + q_base + o_kh, mask=mask_kh, other=0.0).to(tl.float32)
+    b_q1 = tl.load(p_mixed + q_base + K_HALF + o_kh, mask=mask_kh, other=0.0).to(tl.float32)
+    b_k0 = tl.load(p_mixed + k_base + o_kh, mask=mask_kh, other=0.0).to(tl.float32)
+    b_k1 = tl.load(p_mixed + k_base + K_HALF + o_kh, mask=mask_kh, other=0.0).to(tl.float32)
+    b_v = tl.load(p_mixed + v_off, mask=mask_v, other=0.0).to(tl.float32)
+
+    if USE_QK_L2NORM_IN_KERNEL:
+        q_inv_norm = 1.0 / tl.sqrt(tl.sum(b_q0 * b_q0) + tl.sum(b_q1 * b_q1) + 1e-6)
+        k_inv_norm = 1.0 / tl.sqrt(tl.sum(b_k0 * b_k0) + tl.sum(b_k1 * b_k1) + 1e-6)
+        b_q0 *= q_inv_norm
+        b_q1 *= q_inv_norm
+        b_k0 *= k_inv_norm
+        b_k1 *= k_inv_norm
+    b_q0 *= scale
+    b_q1 *= scale
+
+    a_val = tl.load(a + i_n * stride_a_tok + i_hv).to(tl.float32)
+    b_val = tl.load(b + i_n * stride_b_tok + i_hv).to(tl.float32)
+    A_log_val = tl.load(A_log + i_hv).to(tl.float32)
+    dt_bias_val = tl.load(dt_bias + i_hv).to(tl.float32)
+    x = a_val + dt_bias_val
+    softplus_x = tl.where(x <= SOFTPLUS_THRESHOLD, tl.log(1.0 + tl.exp(x)), x)
+    g_val = -tl.exp(A_log_val) * softplus_x
+    beta_val = tl.sigmoid(b_val).to(b.dtype.element_ty).to(tl.float32)
+
+    decay = exp(g_val)
+    b_h0 *= decay
+    b_h1 *= decay
+    kv = tl.sum(b_h0 * b_k0[None, :], 1) + tl.sum(b_h1 * b_k1[None, :], 1)
+    b_v = (b_v - kv) * beta_val
+    b_h0 += b_v[:, None] * b_k0[None, :]
+    b_h1 += b_v[:, None] * b_k1[None, :]
+    b_o = tl.sum(b_h0 * b_q0[None, :], 1) + tl.sum(b_h1 * b_q1[None, :], 1)
+    tl.store(p_o, b_o.to(p_o.dtype.element_ty), mask=mask_v)
+
+    row_max = tl.maximum(tl.max(tl.abs(b_h0), axis=1), tl.max(tl.abs(b_h1), axis=1))
+    new_s_stored = (tl.maximum(row_max, 1e-12) / 7.0).to(h_scale.dtype.element_ty)
+    inv_s = 1.0 / tl.maximum(new_s_stored.to(tl.float32), 1e-12)
+    q0 = tl.clamp(tl.floor(b_h0 * inv_s[:, None] + 0.5), -7.0, 7.0).to(tl.int32) + 8
+    q1 = tl.clamp(tl.floor(b_h1 * inv_s[:, None] + 0.5), -7.0, 7.0).to(tl.int32) + 8
+    packed_out = ((q1 << 4) | q0).to(tl.uint8)
+    tl.store(p_hq, packed_out, mask=mask_h)
+    tl.store(p_hs, new_s_stored, mask=mask_v)
+
+
+def fused_recurrent_gdn_int4_packed_decode(
+    mixed_qkv: torch.Tensor,
+    a: torch.Tensor,
+    b: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    scale: float,
+    h_q: torch.Tensor,
+    h_scale: torch.Tensor,
+    out: torch.Tensor,
+    ssm_state_indices: torch.Tensor,
+    use_qk_l2norm_in_kernel: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    B = mixed_qkv.shape[0]
+    HV, V, K_HALF = h_q.shape[-3:]
+    K = K_HALF * 2
+    q_dim = (mixed_qkv.shape[1] - HV * V) // 2
+    H = q_dim // K
+    BK_HALF = triton.next_power_of_2(K_HALF)
+    BV = min(triton.next_power_of_2(V), 16)
+    grid = (triton.cdiv(V, BV), B * HV)
+    fused_recurrent_gdn_int4_packed_decode_kernel[grid](
+        mixed_qkv=mixed_qkv,
+        a=a,
+        b=b,
+        A_log=A_log,
+        dt_bias=dt_bias,
+        o=out,
+        h_q=h_q,
+        h_scale=h_scale,
+        ssm_state_indices=ssm_state_indices,
+        scale=scale,
+        stride_mixed_qkv_tok=mixed_qkv.stride(0),
+        stride_a_tok=a.stride(0),
+        stride_b_tok=b.stride(0),
+        stride_hq_slot=h_q.stride(0),
+        stride_hs_slot=h_scale.stride(0),
+        stride_indices_seq=ssm_state_indices.stride(0),
+        H=H,
+        HV=HV,
+        K=K,
+        V=V,
+        BK_HALF=BK_HALF,
+        BV=BV,
+        SOFTPLUS_THRESHOLD=20.0,
+        USE_QK_L2NORM_IN_KERNEL=use_qk_l2norm_in_kernel,
+        num_warps=1,
+        num_stages=3,
+    )
+    return out, h_q

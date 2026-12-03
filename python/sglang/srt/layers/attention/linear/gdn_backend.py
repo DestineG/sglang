@@ -1136,6 +1136,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
         layer_cache = self.state_layer_cache(layer.layer_id)
         conv_states = layer_cache.conv[0]
         ssm_states = layer_cache.temporal
+        ssm_scales = layer_cache.temporal_scale
         query_start_loc = self.forward_metadata.query_start_loc
         cache_indices = self.forward_metadata.mamba_cache_indices
         # GDN ReplaySSM (slice 1a): per-layer ring slices + the once-per-forward
@@ -1309,6 +1310,10 @@ class GDNAttnBackend(MambaAttnBackendBase):
 
         # Skip split + reshape + separate gating kernel by consuming
         # the packed mixed_qkv directly in a single fused Triton kernel.
+        if ssm_scales is not None and not self.kernel_dispatcher.supports_packed_decode:
+            raise RuntimeError(
+                "SGLANG_GDN_STATE_QUANT requires Triton packed_decode backend."
+            )
         if self.kernel_dispatcher.supports_packed_decode:
             core_attn_out = self.kernel_dispatcher.packed_decode(
                 mixed_qkv=mixed_qkv,
@@ -1318,6 +1323,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 dt_bias=layer.dt_bias,
                 scale=layer.head_k_dim**-0.5,
                 ssm_states=ssm_states,
+                ssm_scales=ssm_scales,
                 cache_indices=cache_indices,
                 num_v_heads=layer.num_v_heads,
                 head_v_dim=layer.head_v_dim,
@@ -1555,6 +1561,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
         mamba_cache_params = self.state_layer_cache(layer.layer_id)
         conv_states = mamba_cache_params.conv[0]
         ssm_states = mamba_cache_params.temporal
+        ssm_scales = mamba_cache_params.temporal_scale
         if self.mis_metadata is not None:
             if is_target_verify:
                 raise ValueError("GDN MIS does not support target verify")
@@ -1771,19 +1778,66 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 # Snapshot-capable kernels can supply just the selected FP32
                 # checkpoint instead of materializing all per-chunk states.
                 assert forward_metadata.track_chunk_idx is not None
+                k_track = (
+                    ssm_states.shape[-1] * 2
+                    if ssm_scales is not None and ssm_states.dtype == torch.uint8
+                    else ssm_states.shape[-1]
+                )
                 h_track_buf = torch.empty(
-                    (len(cache_indices), *ssm_states.shape[1:]),
+                    (len(cache_indices), ssm_states.shape[1], ssm_states.shape[2], k_track),
                     dtype=torch.float32,
                     device=ssm_states.device,
                 )
+            if ssm_scales is not None:
+                # Bridge quantized state pool (int8 or packed uint8 int4) via an FP32
+                # per-batch scratch buffer so chunked prefill runs at full precision.
+                k_full = (
+                    ssm_states.shape[-1] * 2
+                    if ssm_states.dtype == torch.uint8
+                    else ssm_states.shape[-1]
+                )
+                num_seqs_ext = cache_indices.shape[0]
+                ext_ssm_buf = torch.zeros(
+                    (num_seqs_ext, ssm_states.shape[1], ssm_states.shape[2], k_full),
+                    dtype=torch.float32,
+                    device=ssm_states.device,
+                )
+                valid_mask = cache_indices >= 0
+                if valid_mask.any():
+                    valid_idx = cache_indices[valid_mask]
+                    valid_scales = ssm_scales[valid_idx].float().unsqueeze(-1)
+                    if ssm_states.dtype == torch.int8:
+                        ext_ssm_buf[valid_mask] = (
+                            ssm_states[valid_idx].float() * valid_scales
+                        )
+                    else:
+                        packed = ssm_states[valid_idx]
+                        lo = ((packed & 0x0F).to(torch.int16) - 8).float()
+                        hi = (((packed >> 4) & 0x0F).to(torch.int16) - 8).float()
+                        ext_ssm_buf[valid_mask] = (
+                            torch.cat([lo, hi], dim=-1) * valid_scales
+                        )
+                ext_cache_indices = torch.where(
+                    valid_mask,
+                    torch.arange(
+                        num_seqs_ext,
+                        device=cache_indices.device,
+                        dtype=cache_indices.dtype,
+                    ),
+                    cache_indices,
+                )
+            else:
+                ext_ssm_buf = ssm_states_contig
+                ext_cache_indices = state_cache_indices
+
             core_attn_out, last_recurrent_state, h = self.kernel_dispatcher.extend(
                 q=query,
                 k=key,
                 v=value,
                 g=g,
                 beta=beta,
-                ssm_states=ssm_states_contig,
-                cache_indices=state_cache_indices,
+                ssm_states=ext_ssm_buf,
+                cache_indices=ext_cache_indices,
                 query_start_loc=query_start_loc,
                 state_checkpoint_cu_starts=(
                     forward_metadata.state_checkpoint_cu_starts
@@ -1812,6 +1866,40 @@ class GDNAttnBackend(MambaAttnBackendBase):
                 ),
             )
 
+            if ssm_scales is not None:
+                valid_mask = cache_indices >= 0
+                if valid_mask.any():
+                    valid_idx = cache_indices[valid_mask]
+                    h_f32 = ext_ssm_buf[valid_mask]
+                    row_max = h_f32.abs().amax(dim=-1).clamp_min(1e-12)
+                    if ssm_states.dtype == torch.int8:
+                        new_scale = (row_max / 127.0).to(ssm_scales.dtype)
+                        inv_s = 1.0 / new_scale.float().unsqueeze(-1)
+                        ssm_states[valid_idx] = (
+                            (h_f32 * inv_s).round().clamp(-127.0, 127.0).to(torch.int8)
+                        )
+                        ssm_scales[valid_idx] = new_scale
+                    else:
+                        new_scale = (row_max / 7.0).to(ssm_scales.dtype)
+                        inv_s = 1.0 / new_scale.float().unsqueeze(-1)
+                        half = h_f32.shape[-1] // 2
+                        lo_q = (
+                            (h_f32[..., :half] * inv_s)
+                            .round()
+                            .clamp(-7.0, 7.0)
+                            .to(torch.int16)
+                            + 8
+                        ).to(torch.uint8)
+                        hi_q = (
+                            (h_f32[..., half:] * inv_s)
+                            .round()
+                            .clamp(-7.0, 7.0)
+                            .to(torch.int16)
+                            + 8
+                        ).to(torch.uint8)
+                        ssm_states[valid_idx] = lo_q | (hi_q << 4)
+                        ssm_scales[valid_idx] = new_scale
+
             if is_npu() and last_recurrent_state is not None:
                 last_recurrent_state = last_recurrent_state.to(
                     ssm_states.dtype, copy=False
@@ -1821,11 +1909,21 @@ class GDNAttnBackend(MambaAttnBackendBase):
             if needs_state_gather:
                 # Scatter the in-place-updated contiguous copies back to the
                 # strided envelope pool (advanced indexing handles the strides).
-                unstage_pool_states(
-                    (conv_states, ssm_states),
-                    (conv_states_contig, ssm_states_contig),
-                    staging,
-                )
+                # When ssm_scales is active, ssm_states was already updated in-place
+                # above; only unstage conv_states so stale ssm_states_contig does not
+                # overwrite the freshly quantized state.
+                if ssm_scales is not None:
+                    unstage_pool_states(
+                        (conv_states,),
+                        (conv_states_contig,),
+                        staging,
+                    )
+                else:
+                    unstage_pool_states(
+                        (conv_states, ssm_states),
+                        (conv_states_contig, ssm_states_contig),
+                        staging,
+                    )
 
             if forward_metadata.has_mamba_track_mask:
                 self._track_mamba_state_extend(
@@ -1834,6 +1932,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     ssm_states,
                     forward_metadata,
                     h_track_buf=h_track_buf,
+                    ssm_scales=ssm_scales,
                 )
 
         return core_attn_out

@@ -1127,6 +1127,17 @@ class MambaAttnBackendBase(AttentionBackend):
                     forward_batch.batch_size,
                     check_freed_slots=self.enable_unified_memory,
                 )
+                scale_pool = self.state_pool.mamba_cache.temporal_scale
+                if scale_pool is not None:
+                    track_mamba_states_all_layers(
+                        conv_pool,
+                        scale_pool,
+                        cache_indices,
+                        forward_batch.mamba_track_mask,
+                        self.forward_metadata.mamba_track_indices,
+                        forward_batch.batch_size,
+                        check_freed_slots=self.enable_unified_memory,
+                    )
                 return
         track_mamba_states_if_needed(
             conv_states,
@@ -1137,6 +1148,46 @@ class MambaAttnBackendBase(AttentionBackend):
             forward_batch.batch_size,
             check_freed_slots=self.enable_unified_memory,
         )
+        if layer_id is not None and self.state_pool.mamba_cache.temporal_scale is not None:
+            layer_idx = self.state_layer_indices[layer_id]
+            track_mamba_states_if_needed(
+                conv_states,
+                self.state_pool.mamba_cache.temporal_scale[layer_idx],
+                cache_indices,
+                forward_batch.mamba_track_mask,
+                self.forward_metadata.mamba_track_indices,
+                forward_batch.batch_size,
+                check_freed_slots=self.enable_unified_memory,
+            )
+
+    @staticmethod
+    def _quantize_gdn_state_into_pool(
+        src_f32: torch.Tensor,
+        ssm_states: torch.Tensor,
+        ssm_scales: torch.Tensor,
+        dst_indices: torch.Tensor,
+    ) -> None:
+        h_f32 = src_f32.float()
+        row_max = h_f32.abs().amax(dim=-1).clamp_min(1e-12)
+        if ssm_states.dtype == torch.int8:
+            new_scale = (row_max / 127.0).to(ssm_scales.dtype)
+            inv_s = 1.0 / new_scale.float().unsqueeze(-1)
+            ssm_states[dst_indices] = (
+                (h_f32 * inv_s).round().clamp(-127.0, 127.0).to(torch.int8)
+            )
+            ssm_scales[dst_indices] = new_scale
+        else:
+            new_scale = (row_max / 7.0).to(ssm_scales.dtype)
+            inv_s = 1.0 / new_scale.float().unsqueeze(-1)
+            half = h_f32.shape[-1] // 2
+            lo_q = (
+                (h_f32[..., :half] * inv_s).round().clamp(-7.0, 7.0).to(torch.int16) + 8
+            ).to(torch.uint8)
+            hi_q = (
+                (h_f32[..., half:] * inv_s).round().clamp(-7.0, 7.0).to(torch.int16) + 8
+            ).to(torch.uint8)
+            ssm_states[dst_indices] = lo_q | (hi_q << 4)
+            ssm_scales[dst_indices] = new_scale
 
     def _track_mamba_state_extend(
         self,
@@ -1147,6 +1198,7 @@ class MambaAttnBackendBase(AttentionBackend):
         track_states: Optional[torch.Tensor] = None,
         *,
         h_track_buf: Optional[torch.Tensor] = None,
+        ssm_scales: Optional[torch.Tensor] = None,
     ):
         """Copy extend SSM state at the last chunk boundary to track slots (source
         depends on chunk alignment; see `_init_track_ssm_indices`).
@@ -1162,27 +1214,43 @@ class MambaAttnBackendBase(AttentionBackend):
             # were requested. Aligned-only tracking reads the final state below.
             if forward_metadata.track_ssm_h_src.numel() > 0:
                 if h_track_buf is not None:
-                    ssm_states[forward_metadata.track_ssm_h_dst] = h_track_buf[
-                        forward_metadata.track_ssm_h_batch_src
-                    ].to(ssm_states.dtype, copy=False)
+                    src_h = h_track_buf[forward_metadata.track_ssm_h_batch_src]
                 else:
                     assert h is not None
                     h = h.squeeze(0)
-                    ssm_states[forward_metadata.track_ssm_h_dst] = h[
-                        forward_metadata.track_ssm_h_src
-                    ].to(ssm_states.dtype, copy=False)
+                    src_h = h[forward_metadata.track_ssm_h_src]
+                if ssm_scales is not None:
+                    self._quantize_gdn_state_into_pool(
+                        src_h, ssm_states, ssm_scales, forward_metadata.track_ssm_h_dst
+                    )
+                else:
+                    ssm_states[forward_metadata.track_ssm_h_dst] = src_h.to(
+                        ssm_states.dtype, copy=False
+                    )
             if (
                 forward_metadata.track_ssm_recompute_dst is not None
                 and forward_metadata.track_ssm_recompute_dst.numel() > 0
             ):
                 assert track_states is not None
-                ssm_states[forward_metadata.track_ssm_recompute_dst] = (
-                    track_states.squeeze(0).to(ssm_states.dtype, copy=False)
-                )
+                if ssm_scales is not None:
+                    self._quantize_gdn_state_into_pool(
+                        track_states.squeeze(0),
+                        ssm_states,
+                        ssm_scales,
+                        forward_metadata.track_ssm_recompute_dst,
+                    )
+                else:
+                    ssm_states[forward_metadata.track_ssm_recompute_dst] = (
+                        track_states.squeeze(0).to(ssm_states.dtype, copy=False)
+                    )
             if forward_metadata.track_ssm_final_src.numel() > 0:
                 ssm_states[forward_metadata.track_ssm_final_dst] = ssm_states[
                     forward_metadata.track_ssm_final_src
                 ]
+                if ssm_scales is not None:
+                    ssm_scales[forward_metadata.track_ssm_final_dst] = ssm_scales[
+                        forward_metadata.track_ssm_final_src
+                    ]
 
 
 class Mamba2AttnBackend(MambaAttnBackendBase):
