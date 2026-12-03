@@ -1,3 +1,4 @@
+import os
 # Copyright 2025 SGLang Team
 # Licensed under the Apache License, Version 2.0 (the "License");
 # you may not use this file except in compliance with the License.
@@ -118,11 +119,19 @@ class BaseLinearStateParams(ABC):
             np.sum([np.prod(conv_shape) for conv_shape in self.shape.conv])
         )
 
-        ssm_numel = int(np.prod(self.shape.temporal))
-        return (
-            conv_numel * self.dtype.conv.itemsize
-            + ssm_numel * self.dtype.temporal.itemsize
-        ) * len(self.layers)
+        state_quant_mode = os.environ.get("SGLANG_GDN_STATE_QUANT", "").strip().lower()
+        if state_quant_mode in ("int8", "int4") and len(self.shape.temporal) == 3:
+            hv, v_dim, k_dim = self.shape.temporal
+            scale_bytes = hv * v_dim * torch.bfloat16.itemsize
+            if state_quant_mode == "int8":
+                ssm_bytes = hv * v_dim * k_dim + scale_bytes
+            else:
+                ssm_bytes = hv * v_dim * (k_dim // 2) + scale_bytes
+        else:
+            ssm_numel = int(np.prod(self.shape.temporal))
+            ssm_bytes = ssm_numel * self.dtype.temporal.itemsize
+
+        return (conv_numel * self.dtype.conv.itemsize + ssm_bytes) * len(self.layers)
 
     def replayssm_ring_bytes_per_req(self, record_len: int) -> int:
         """ReplaySSM spec-verify scratch bytes across all layers.

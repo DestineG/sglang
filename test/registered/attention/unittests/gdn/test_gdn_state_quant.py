@@ -342,3 +342,37 @@ def test_mamba_pool_quant_clear_and_copy(mode: str, monkeypatch):
     layer0 = pool.mamba_cache.at_layer_idx(0)
     assert layer0.temporal_scale is not None
     assert layer0.temporal_scale.shape == (9, 16, 128)
+
+
+def test_mamba_cache_per_req_quant_sizing(monkeypatch):
+    shape = Mamba2StateShape.create(
+        tp_world_size=1,
+        intermediate_size=2048,
+        n_groups=1,
+        num_heads=16,
+        head_dim=128,
+        state_size=128,
+        conv_kernel=4,
+    )
+    params = Mamba2CacheParams(
+        shape=shape,
+        dtype=Mamba2StateDType(conv=torch.bfloat16, temporal=torch.float32),
+        layers=list(range(24)),
+    )
+
+    monkeypatch.delenv("SGLANG_GDN_STATE_QUANT", raising=False)
+    fp32_bytes = params.mamba_cache_per_req
+
+    monkeypatch.setenv("SGLANG_GDN_STATE_QUANT", "int8")
+    int8_bytes = params.mamba_cache_per_req
+
+    monkeypatch.setenv("SGLANG_GDN_STATE_QUANT", "int4")
+    int4_bytes = params.mamba_cache_per_req
+
+    # Verify exact bytes: conv + (ssm_q + bf16_scale) across 24 layers
+    conv_bytes = sum(int(s[0] * s[1]) for s in shape.conv) * 2
+    hv, v_dim, k_dim = shape.temporal
+    assert int8_bytes == (conv_bytes + hv * v_dim * k_dim + hv * v_dim * 2) * 24
+    assert int4_bytes == (conv_bytes + hv * v_dim * (k_dim // 2) + hv * v_dim * 2) * 24
+    assert fp32_bytes / int8_bytes > 3.5
+    assert fp32_bytes / int4_bytes > 6.5
